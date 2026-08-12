@@ -1,16 +1,45 @@
 import gradio as gr
-import gspread
+import pandas as pd
 import base64
 import os
+import json
+import time
+import gspread
+from google.oauth2.service_account import Credentials
 
-# ==================== CẤU HÌNH Google Sheet ====================
+# ==================== CẤU HÌNH LINK SHEET & ẢNH ====================
 SPREADSHEET_URL = "https://docs.google.com/spreadsheets/d/19-LX3OTpHZaZGJpDFL82ca-HeIc7d4ioSgNy2LoD-Rc/edit?usp=sharing"
 SHEET_NAME = "Sheet1"
-BG_IMAGE_PATH = "background.png"
-CREDENTIALS_PATH = "credentials.json"
-# ===============================================================
 
-# Hàm đọc ảnh nền local sang base64
+BG_IMAGE_PATH = "background.png"
+JSON_KEY_PATH = "credentials.json"
+
+# GLOBAL CACHE DÙNG ĐỂ CHỐNG Quota Exceeded (429)
+CACHE_QUESTION = "⚠️ Đang tải dữ liệu câu hỏi..."
+LAST_FETCH_TIME = 0
+CACHE_TTL = 3.0  # Đọc Google Sheet tối đa 1 lần mỗi 3 giây
+GSPREAD_CLIENT = None
+# ===================================================================
+
+def init_gspread():
+    global GSPREAD_CLIENT
+    if GSPREAD_CLIENT is not None:
+        return GSPREAD_CLIENT
+    try:
+        if not os.path.exists(JSON_KEY_PATH):
+            print(f"⚠️ Chưa tìm thấy file {JSON_KEY_PATH}!")
+            return None
+        scopes = [
+            'https://www.googleapis.com/auth/spreadsheets',
+            'https://www.googleapis.com/auth/drive'
+        ]
+        creds = Credentials.from_service_account_file(JSON_KEY_PATH, scopes=scopes)
+        GSPREAD_CLIENT = gspread.authorize(creds)
+        return GSPREAD_CLIENT
+    except Exception as e:
+        print(f"Lỗi khởi tạo Service Account: {e}")
+        return None
+
 def get_base64_image(image_path):
     if os.path.exists(image_path):
         with open(image_path, "rb") as img_file:
@@ -22,7 +51,7 @@ def get_base64_image(image_path):
 
 bg_base64 = get_base64_image(BG_IMAGE_PATH)
 
-# CSS giao diện
+# ==================== CSS CĂN CHỈNH 1 CÂU HỎI TRÌNH CHIẾU ====================
 custom_css = f"""
 html, body, .gradio-container {{
     width: 100vw !important;
@@ -81,7 +110,6 @@ footer, header, .svelte-1517215, .toast-container, .loading, .pending, .progress
 }}
 """
 
-# JS cho phím tắt toàn màn hình (phím F)
 custom_js = """
 function initShortcuts() {
     document.addEventListener('keydown', function(e) {
@@ -99,41 +127,68 @@ function initShortcuts() {
 def format_question(text):
     return f"Câu hỏi: {text}"
 
-# Đọc câu hỏi được tích hiển thị từ Google Sheet
+# LẤY DỮ LIỆU CÂU HỎI ĐƯỢC CHỌN VỚI CACHE VÀ RETRY
 def fetch_active_question():
-    try:
-        if not os.path.exists(CREDENTIALS_PATH):
-            return "⚠️ Không tìm thấy file credentials.json!"
+    global CACHE_QUESTION, LAST_FETCH_TIME, GSPREAD_CLIENT
 
-        gc = gspread.service_account(filename=CREDENTIALS_PATH)
-        sh = gc.open_by_url(SPREADSHEET_URL)
-        worksheet = sh.worksheet(SHEET_NAME)
-        all_values = worksheet.get_all_values()
+    current_time = time.time()
 
-        if len(all_values) > 1:
-            for row in all_values[1:]:
-                if len(row) >= 3 and row[1].strip() != '':
-                    status = str(row[2]).strip().lower()
-                    if status in ['1', 'true', 'x', 'yes', 'hiển thị']:
-                        return format_question(str(row[1]).strip())
-                        
-        return "⚠️ Chưa có câu hỏi nào được chọn hiển thị trên Trang tính!"
-    except Exception as e:
-        print(f"Lỗi: {e}")
-        return "⚠️ Lỗi kết nối Google Sheet!"
+    # BƯỚC 1: Nếu thời gian giữa các lần quét < CACHE_TTL (3s), trả về Cache
+    if CACHE_QUESTION and (current_time - LAST_FETCH_TIME < CACHE_TTL):
+        return CACHE_QUESTION
 
-# Tạo ứng dụng Gradio
+    # BƯỚC 2: Thử kết nối và lọc câu hỏi có tích hiển thị ở Cột C
+    retries = 3
+    for attempt in range(retries):
+        try:
+            client = init_gspread()
+            if not client:
+                break
+
+            sh = client.open_by_url(SPREADSHEET_URL)
+            worksheet = sh.worksheet(SHEET_NAME)
+            all_values = worksheet.get_all_values()
+
+            if len(all_values) > 1:
+                active_q = "⚠️ Chưa có câu hỏi nào được chọn hiển thị trên Trang tính!"
+                for row in all_values[1:]:
+                    if len(row) >= 3 and str(row[1]).strip() != '':
+                        status = str(row[2]).strip().lower()
+                        if status in ['1', 'true', 'x', 'yes', 'hiển thị']:
+                            active_q = format_question(str(row[1]).strip())
+                            break
+                
+                CACHE_QUESTION = active_q
+                LAST_FETCH_TIME = current_time
+                return CACHE_QUESTION
+            break
+        except Exception as e:
+            print(f"Lần thử {attempt + 1}/{retries} thất bại: {e}")
+            GSPREAD_CLIENT = None
+            time.sleep(0.5)
+
+    # BƯỚC 3: Nếu lỗi kết nối hoàn toàn, dùng lại kết quả Cache cũ
+    return CACHE_QUESTION
+
+# DỰNG GIAO DIỆN GRADIO
 with gr.Blocks(title="Full Screen Presenter") as demo:
     with gr.Column(elem_id="stage-container"):
         with gr.Column(elem_id="question-card"):
             q_display = gr.Markdown(elem_id="question-text")
 
-    # Load dữ liệu lần đầu
+    # Load dữ liệu đầu tiên
     demo.load(fn=fetch_active_question, outputs=[q_display], show_progress="hidden")
 
-    # Cấu hình quét tự động mỗi 1.5 giây
+    # Quét tự động
     timer = gr.Timer(1.5)
     timer.tick(fn=fetch_active_question, outputs=[q_display], show_progress="hidden")
 
 if __name__ == "__main__":
-    demo.launch(css=custom_css, js=custom_js)
+    # Đọc Port động do Render cấp phát để sửa lỗi "No open ports detected"
+    port = int(os.environ.get("PORT", 7860))
+    demo.launch(
+        server_name="0.0.0.0",
+        server_port=port,
+        css=custom_css,
+        js=custom_js
+    )
