@@ -14,7 +14,7 @@ SHEET_NAME = "Sheet1"
 BG_IMAGE_PATH = "background.png"
 JSON_KEY_PATH = "credentials.json"
 
-# GLOBAL CACHE DÙNG ĐỂ CHỐNG Quota Exceeded (429)
+# GLOBAL CACHE DÙNG ĐỂ CHỐNG QUOTA EXCEEDED (429) VÀ GIẢM TIMEOUT
 CACHE_QUESTION = "⚠️ Đang tải dữ liệu câu hỏi..."
 LAST_FETCH_TIME = 0
 CACHE_TTL = 3.0  # Đọc Google Sheet tối đa 1 lần mỗi 3 giây
@@ -51,7 +51,7 @@ def get_base64_image(image_path):
 
 bg_base64 = get_base64_image(BG_IMAGE_PATH)
 
-# ==================== CSS CĂN CHỈNH 1 CÂU HỎI TRÌNH CHIẾU ====================
+# ==================== CSS CĂN CHỈNH GIAO DIỆN ====================
 custom_css = f"""
 html, body, .gradio-container {{
     width: 100vw !important;
@@ -127,18 +127,17 @@ function initShortcuts() {
 def format_question(text):
     return f"Câu hỏi: {text}"
 
-# LẤY DỮ LIỆU CÂU HỎI ĐƯỢC CHỌN VỚI CACHE VÀ RETRY
+# LẤY DỮ LIỆU CÂU HỎI VỚI CACHE VÀ XỬ LÝ LỖI MẠNG
 def fetch_active_question():
     global CACHE_QUESTION, LAST_FETCH_TIME, GSPREAD_CLIENT
 
     current_time = time.time()
 
-    # BƯỚC 1: Nếu thời gian giữa các lần quét < CACHE_TTL (3s), trả về Cache
+    # Nếu gọi quá gần nhau (<3s), trả về Cache lập tức
     if CACHE_QUESTION and (current_time - LAST_FETCH_TIME < CACHE_TTL):
         return CACHE_QUESTION
 
-    # BƯỚC 2: Thử kết nối và lọc câu hỏi có tích hiển thị ở Cột C
-    retries = 3
+    retries = 2
     for attempt in range(retries):
         try:
             client = init_gspread()
@@ -165,30 +164,26 @@ def fetch_active_question():
         except Exception as e:
             print(f"Lần thử {attempt + 1}/{retries} thất bại: {e}")
             GSPREAD_CLIENT = None
-            time.sleep(0.5)
+            time.sleep(0.3)
 
-    # BƯỚC 3: Nếu lỗi kết nối hoàn toàn, dùng lại kết quả Cache cũ
     return CACHE_QUESTION
 
-# DỰNG GIAO DIỆN GRADIO
-with gr.Blocks(title="Full Screen Presenter") as demo:
+# DỰNG GIAO DIỆN GRADIO (Truyền css và js chuẩn vào Blocks)
+with gr.Blocks(title="Full Screen Presenter", css=custom_css, js=custom_js) as demo:
     with gr.Column(elem_id="stage-container"):
         with gr.Column(elem_id="question-card"):
             q_display = gr.Markdown(elem_id="question-text")
 
-    # Load dữ liệu đầu tiên
     demo.load(fn=fetch_active_question, outputs=[q_display], show_progress="hidden")
 
-    # Quét tự động
+    # Timer quét tự động 1.5s
     timer = gr.Timer(1.5)
     timer.tick(fn=fetch_active_question, outputs=[q_display], show_progress="hidden")
 
 if __name__ == "__main__":
-    # Đọc Port động do Render cấp phát để sửa lỗi "No open ports detected"
+    # Đọc PORT môi trường từ Render
     port = int(os.environ.get("PORT", 7860))
     demo.launch(
         server_name="0.0.0.0",
-        server_port=port,
-        css=custom_css,
-        js=custom_js
+        server_port=port
     )
